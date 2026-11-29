@@ -1825,6 +1825,7 @@
   "conn_api_key_token_optional": "Clé API / jeton (facultatif)",
   "conn_scrob_bingebase": "Scrob → Bingebase",
   "conn_watched_status": "État de visionnage",
+  "conn_sync_watched_hint": "S'applique aussi au scrobbling en direct par webhook : désactivé, les éléments terminés sur ce serveur ne sont pas marqués comme vus dans Scrob, même via le webhook.",
   "conn_push_all_history": "Envoyer tout l’historique",
   "conn_media_managers": "Gestionnaires de médias",
   "conn_let_me_customize_root_folder_quality": "Me laisser personnaliser le dossier racine, le profil de qualité et les tags lors de l’ajout",
@@ -2379,5 +2380,14 @@
   "settings_episode_order_saved_tmdb": "Les nouvelles séries utiliseront l’ordre TMDB.",
   "conn_arr_collection_sync": "Synchronisation de la collection",
   "conn_arr_collection_sync_hint": "Les titres avec un fichier dans {app} sont marqués comme dans la collection de Scrob, et en sortent quand le fichier disparaît.",
-  "conn_arr_sync_collection_now": "Synchroniser la collection"
+  "conn_arr_sync_collection_now": "Synchroniser la collection",
+  "settings_display_rating_source": "Source de la note",
+  "settings_display_rating_source_description": "La note affichée sur les badges des affiches et les pages de titres. Les sources autres que TMDB proviennent de MDBList et reviennent à TMDB lorsqu’un titre n’y a pas de note.",
+  "settings_display_rating_source_needs_key": "Nécessite une clé API MDBList – ajoutez-en une dans {link}. D’ici là, seule la note TMDB est affichée.",
+  "settings_display_rating_source_connections": "Connexions",
+  "settings_display_rating_source_tmdb": "TMDB (par défaut)",
+  "settings_display_rating_source_tomatometer": "Rotten Tomatoes – Tomatometer (critiques)",
+  "settings_display_rating_source_popcornmeter": "Rotten Tomatoes – Popcornmeter (public)",
+  "settings_display_show_tmdb": "Afficher aussi la note TMDB",
+  "settings_display_show_tmdb_description": "Garde l’étoile TMDB dans le même badge, p. ex. « ★ 8.3 | 🍿 94% »."
 }

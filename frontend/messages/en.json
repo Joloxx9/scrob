@@ -1825,6 +1825,7 @@
   "conn_api_key_token_optional": "API Key / Token (Optional)",
   "conn_scrob_bingebase": "Scrob → Bingebase",
   "conn_watched_status": "Watched status",
+  "conn_sync_watched_hint": "Also applies to live webhook scrobbling: with this off, items you finish on this server are not marked watched in Scrob, even through the webhook.",
   "conn_push_all_history": "Push all history",
   "conn_media_managers": "Media Managers",
   "conn_let_me_customize_root_folder_quality": "Let me customize root folder/quality profile/tags when adding",
@@ -2379,5 +2380,14 @@
   "settings_episode_order_saved_tmdb": "New shows will use TMDB ordering.",
   "conn_arr_collection_sync": "Collection sync",
   "conn_arr_collection_sync_hint": "Titles with a file in {app} are marked collected in Scrob, and leave the collection when the file is gone.",
-  "conn_arr_sync_collection_now": "Sync collection now"
+  "conn_arr_sync_collection_now": "Sync collection now",
+  "settings_display_rating_source": "Rating source",
+  "settings_display_rating_source_description": "Which rating the poster badges and title pages show. Sources other than TMDB come from MDBList and fall back to TMDB when a title has no rating there.",
+  "settings_display_rating_source_needs_key": "Needs an MDBList API key – add one under {link}. Until then only TMDB is shown.",
+  "settings_display_rating_source_connections": "Connections",
+  "settings_display_rating_source_tmdb": "TMDB (default)",
+  "settings_display_rating_source_tomatometer": "Rotten Tomatoes – Tomatometer (critics)",
+  "settings_display_rating_source_popcornmeter": "Rotten Tomatoes – Popcornmeter (audience)",
+  "settings_display_show_tmdb": "Show TMDB next to it",
+  "settings_display_show_tmdb_description": "Keep the TMDB star in the same badge, e.g. \"★ 8.3 | 🍿 94%\"."
 }

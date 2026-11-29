@@ -1825,6 +1825,7 @@
   "conn_api_key_token_optional": "Chave da API / Token (opcional)",
   "conn_scrob_bingebase": "Scrob → Bingebase",
   "conn_watched_status": "Estado de visualização",
+  "conn_sync_watched_hint": "Aplica-se também ao scrobbling em direto por webhook: desativado, os itens que terminar neste servidor não são marcados como vistos no Scrob, mesmo através do webhook.",
   "conn_push_all_history": "Enviar todo o histórico",
   "conn_media_managers": "Gestores de media",
   "conn_let_me_customize_root_folder_quality": "Deixar-me personalizar a pasta raiz/perfil de qualidade/etiquetas ao adicionar",
@@ -2379,5 +2380,14 @@
   "settings_episode_order_saved_tmdb": "As novas séries usarão a ordem do TMDB.",
   "conn_arr_collection_sync": "Sincronização da coleção",
   "conn_arr_collection_sync_hint": "Os títulos com um ficheiro no {app} ficam marcados como na coleção do Scrob e saem dela quando o ficheiro desaparece.",
-  "conn_arr_sync_collection_now": "Sincronizar coleção agora"
+  "conn_arr_sync_collection_now": "Sincronizar coleção agora",
+  "settings_display_rating_source": "Fonte da classificação",
+  "settings_display_rating_source_description": "A classificação mostrada nos emblemas dos cartazes e nas páginas de títulos. As fontes além do TMDB vêm do MDBList e recorrem ao TMDB quando um título não tem classificação aí.",
+  "settings_display_rating_source_needs_key": "Requer uma chave de API do MDBList – adicione uma em {link}. Até lá, só é mostrado o TMDB.",
+  "settings_display_rating_source_connections": "Ligações",
+  "settings_display_rating_source_tmdb": "TMDB (predefinição)",
+  "settings_display_rating_source_tomatometer": "Rotten Tomatoes – Tomatometer (críticos)",
+  "settings_display_rating_source_popcornmeter": "Rotten Tomatoes – Popcornmeter (público)",
+  "settings_display_show_tmdb": "Mostrar também o TMDB",
+  "settings_display_show_tmdb_description": "Mantém a estrela do TMDB no mesmo emblema, p. ex. «★ 8.3 | 🍿 94%»."
 }
