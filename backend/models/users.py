@@ -82,6 +82,7 @@ class UserSettings(Base):
     trakt_refresh_token      : Mapped[Optional[str]]      = mapped_column(String(2000))
     trakt_token_expires_at   : Mapped[Optional[int]]      = mapped_column(BigInteger)  # Unix timestamp
     trakt_device_code        : Mapped[Optional[str]]      = mapped_column(String(255))  # Temporary during device auth
+    trakt_code_verifier      : Mapped[Optional[str]]      = mapped_column(String(128))  # PKCE verifier, temporary during device auth (#457)
 
     # Trakt inbound sync flags (Trakt → Scrob)
     trakt_sync_watched       : Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
@@ -206,6 +207,19 @@ class UserSettings(Base):
     # Collapse consecutive same-show episodes within a date on the History
     # page into one row instead of listing each individually (#391).
     condense_history_by_show : Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Watched button on an unwatched movie/episode logs a "Just now" play
+    # straight away instead of opening the watch history popup (#568).
+    one_click_watched : Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Homepage section order and visibility, [{"key": ..., "visible": ...}]
+    # (#114). Null means the default layout; the frontend fills in any
+    # section added later (frontend/src/lib/homeSections.ts).
+    home_sections : Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    # Grid or list layout per page, e.g. {"next_up": "list"} (#499, #120).
+    # A page missing from the dict uses the grid.
+    view_modes : Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    # What to blur on things you haven't watched, e.g. {"overviews": true}
+    # (#150). Null or all-false means spoiler protection is off.
+    spoiler_protection : Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     # Web UI language (e.g. "fr"). Null means the default, English.
     # Distinct from profile.metadata_language, which only
     # localizes TMDB/TVDB titles and overviews. The frontend mirrors it into

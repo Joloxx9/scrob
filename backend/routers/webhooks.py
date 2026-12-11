@@ -35,6 +35,7 @@ from core.episode_order import (
     get_mapping_by_tvdb_position,
     normalize_order_key,
     reconcile_divergent_episode_media,
+    refresh_episode_orders_for_show,
 )
 from core.rewatch import record_rewatch_progress, get_active_rewatch
 from core.watch_dedup import DEFAULT_DEDUP_WINDOW_MINUTES, dedup_window_from_settings, find_duplicate_watch_event
@@ -883,6 +884,18 @@ async def _handle_unwatch_toggle(db: AsyncSession, user_id: int, media: Media) -
 
 # ── Jellyfin ───────────────────────────────────────────────────────────────────
 
+def _payload_user(payload: dict) -> dict:
+    """The top-level "User" object of a webhook payload, else {}.
+
+    Emby's Webhooks plugin names the user only there ("User": {"Name", "Id"});
+    its Session carries no UserId. Without reading it the other-user check
+    (#405) never fired for Emby, and every household member's plays landed on
+    the connection's account. Only a fallback - an explicit UserId/UserName
+    (Jellyfin) keeps priority."""
+    user = payload.get("User")
+    return user if isinstance(user, dict) else {}
+
+
 def parse_jellyfin_payload(payload: dict) -> dict | None:
     # Emby doesn't send NotificationType at all - its webhooks report the event
     # under "Event" (dotted, lowercase names like "playback.stop"), which the
@@ -946,8 +959,8 @@ def parse_jellyfin_payload(payload: dict) -> dict | None:
             "runtime_ticks": runtime_ticks or None,
             "is_paused": bool(play_state.get("IsPaused", False)),
             "session_id": session.get("Id") or session.get("PlaySessionId"),
-            "username": session.get("UserName") or payload.get("NotificationUsername", ""),
-            "server_user_id": session.get("UserId") or payload.get("UserId"),
+            "username": session.get("UserName") or payload.get("NotificationUsername") or _payload_user(payload).get("Name") or "",
+            "server_user_id": session.get("UserId") or payload.get("UserId") or _payload_user(payload).get("Id"),
             "quality": quality,
             # Authoritative "finished the item" signal for a stop event - trusted
             # over the computed position ratio above, which the auto-play race
@@ -998,8 +1011,8 @@ def parse_jellyfin_payload(payload: dict) -> dict | None:
         "runtime_ticks": runtime_ticks or None,
         "is_paused": bool(payload.get("IsPaused", False)),
         "session_id": payload.get("PlaySessionId") or payload.get("DeviceId"),
-        "username": payload.get("UserName") or payload.get("NotificationUsername", ""),
-        "server_user_id": payload.get("UserId"),
+        "username": payload.get("UserName") or payload.get("NotificationUsername") or _payload_user(payload).get("Name") or "",
+        "server_user_id": payload.get("UserId") or _payload_user(payload).get("Id"),
         "quality": {},
         # Only present on UserDataSaved events (manual watched/unwatched toggle,
         # rating change, favorite, etc. all raise this same notification type).
@@ -1071,10 +1084,24 @@ async def _resolve_tvdb_episode_to_tmdb_position(
             return mapping.tmdb_season_number, mapping.tmdb_episode_number
 
         new_mappings = await ensure_episode_order_mapping_for_season(
-            db, show, season_number, tmdb_api_key, tvdb_api_key
+            db, show, season_number, tmdb_api_key, tvdb_api_key, episode_number=episode_number,
         )
         if not new_mappings:
             return None
+
+        # The stored positions of the show's TVDB orders were built from the
+        # smaller mapping; without this the show page keeps ending before
+        # the episode just mapped (#598). Rebuilt from the mapping alone, so
+        # this is cheap and never recomputes it.
+        try:
+            await refresh_episode_orders_for_show(
+                db, show, tmdb_api_key, tvdb_api_key, force_mapping=False,
+            )
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                "Could not rebuild episode orders for show=%s", show.id
+            )
 
         # A show's next scrobble after this resolves the mapping is exactly
         # when a previously-mistracked episode (recorded under the old raw-
@@ -1215,6 +1242,15 @@ async def _resolve_show_for_episode(
     return show, series_tmdb_id
 
 
+def _unidentified_response(
+    data: dict, reason: str = "episode could not be identified (no season/episode/tmdb_id)",
+) -> dict:
+    """Webhook reply when no Media row came back for the event."""
+    if data.get("ignored_unmatched"):
+        return {"status": "ignored", "reason": "unmatched item ignored (connection setting)"}
+    return {"status": "ignored", "reason": reason}
+
+
 async def find_or_create_media_jellyfin(
     data: dict, db: AsyncSession, api_key: str = None, user_id: int | None = None
 ) -> Media | None:
@@ -1351,6 +1387,13 @@ async def find_or_create_media_jellyfin(
         print(f"  Skipping unidentifiable episode '{data['title']}' (no season/episode/tmdb_id)")
         return None
 
+    # No TMDB id and no show to hang it on: this would be an unmatched stub.
+    # The connection asked to drop those instead (#551, #252).
+    if data.get("skip_unmatched") and not data["tmdb_id"] and not show:
+        print(f"  Ignoring unmatched item '{data['title']}' (connection ignores unmatched items)")
+        data["ignored_unmatched"] = True
+        return None
+
     media, _created = await create_media_safely(
         db,
         int(data["tmdb_id"]) if data["tmdb_id"] else None,
@@ -1388,9 +1431,12 @@ async def find_or_create_media_jellyfin_multi(
 
     results: list[Media] = []
     for ep in range(start, end + 1):
-        media = await find_or_create_media_jellyfin(dict(data, episode_number=ep), db, api_key=api_key, user_id=user_id)
+        ep_data = dict(data, episode_number=ep)
+        media = await find_or_create_media_jellyfin(ep_data, db, api_key=api_key, user_id=user_id)
         if media:
             results.append(media)
+        elif ep_data.get("ignored_unmatched"):
+            data["ignored_unmatched"] = True
     return results
 
 
@@ -1470,11 +1516,13 @@ async def _handle_jellyfin_webhook(request: Request, db: AsyncSession, api_key: 
     # keyed on media (the first episode) — a single stream position doesn't
     # map onto per-sub-episode progress. Collection and completed-watch
     # events loop media_list so every episode in the file is covered.
+    # "Ignore unmatched items" on the connection (#551, #252).
+    data["skip_unmatched"] = bool(conn and conn.ignore_unmatched)
     media_list = await find_or_create_media_jellyfin_multi(data, db, api_key=tmdb_key, user_id=user.id)
     session_key = f"jellyfin:{user.id}:{data['session_id']}"
 
     if not media_list:
-        return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+        return _unidentified_response(data)
     media = media_list[0]
 
     if notification_type in _RUNTIME_BACKFILL_EVENTS:
@@ -1743,11 +1791,13 @@ async def _handle_emby_webhook(request: Request, db: AsyncSession, api_key: str,
     tmdb_key = await _get_tmdb_key(db, settings)
 
     # See the matching comment in _handle_jellyfin_webhook (#138 follow-up).
+    # "Ignore unmatched items" on the connection (#551, #252).
+    data["skip_unmatched"] = bool(conn and conn.ignore_unmatched)
     media_list = await find_or_create_media_jellyfin_multi(data, db, api_key=tmdb_key, user_id=user.id)
     session_key = f"emby:{user.id}:{data['session_id']}"
 
     if not media_list:
-        return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+        return _unidentified_response(data)
     media = media_list[0]
 
     if notification_type in _RUNTIME_BACKFILL_EVENTS:
@@ -1942,6 +1992,8 @@ async def _handle_jellyfin_scrobble_webhook(
     tmdb_key = await _get_tmdb_key(db, settings)
 
     # See the matching comment in _handle_jellyfin_webhook (#138 follow-up).
+    # "Ignore unmatched items" on the connection (#551, #252).
+    data["skip_unmatched"] = bool(conn and conn.ignore_unmatched)
     media_list = await find_or_create_media_jellyfin_multi(data, db, api_key=tmdb_key, user_id=user.id)
     session_key = f"{source}:scrobble:{user.id}:{data['session_id']}"
     # See _duplicated_by_full_connection's docstring (#312) - guards only the
@@ -1949,7 +2001,7 @@ async def _handle_jellyfin_scrobble_webhook(
     is_duplicate = await _duplicated_by_full_connection(db, source, user.id, data["session_id"])
 
     if not media_list:
-        return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+        return _unidentified_response(data)
     media = media_list[0]
 
     if notification_type in _RUNTIME_BACKFILL_EVENTS:
@@ -2128,6 +2180,20 @@ async def emby_webhook_connection(
 
 
 # ── Plex ───────────────────────────────────────────────────────────────────────
+
+async def _plex_section_excluded(db: AsyncSession, conn, data: dict) -> bool:
+    """True when the connection has explicit "Libraries to sync" selected and the
+    event's library section is not one of them. No selection means every library
+    is allowed, and an event without a section id cannot be judged (#631)."""
+    section_id = data.get("library_section_id")
+    if not section_id or conn is None:
+        return False
+    sel_result = await db.execute(
+        select(PlexLibrarySelection).where(PlexLibrarySelection.connection_id == conn.id)
+    )
+    selected_keys = {row.library_key for row in sel_result.scalars().all()}
+    return bool(selected_keys) and str(section_id) not in selected_keys
+
 
 def parse_plex_payload(payload: dict) -> dict | None:
     event = payload.get("event", "")
@@ -2806,6 +2872,13 @@ async def find_or_create_media_plex(
             if existing_ep:
                 return existing_ep
 
+    # No TMDB id and no series to hang it on: this would be an unmatched
+    # stub. The connection asked to drop those instead (#551, #252).
+    if data.get("skip_unmatched") and not data["tmdb_id"] and not series_tmdb_id:
+        print(f"  Ignoring unmatched item '{data['title']}' (connection ignores unmatched items)")
+        data["ignored_unmatched"] = True
+        return None
+
     media, created = await create_media_safely(
         db,
         int(data["tmdb_id"]) if data["tmdb_id"] else None,
@@ -2863,6 +2936,8 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
         conn = await _get_connection_by_id(db, user.id, connection_id)
     else:
         conn = await _get_oldest_connection(db, user.id, "plex")
+    # "Ignore unmatched items" on the connection (#551, #252).
+    data["skip_unmatched"] = bool(conn and conn.ignore_unmatched)
 
     # If a plex server_username is configured on the connection, enforce it.
     account_title = data.get("account_title", "")
@@ -2877,6 +2952,11 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
 
     session_key = f"plex:{user.id}:{data['session_key']}"
 
+    # Playback, watched and rating events honour "Libraries to sync" the same
+    # way library.new/library.update do (#631).
+    if event.startswith("media.") and await _plex_section_excluded(db, conn, data):
+        return {"status": "ignored", "reason": f"library section {data.get('library_section_id')} not in sync selection"}
+
     if event in ("media.play", "media.resume", "media.pause", "media.stop", "media.scrobble", "media.rate"):
         if _is_duplicate_webhook_delivery(f"{session_key}:{event}"):
             return {"status": "ignored", "reason": "duplicate webhook delivery"}
@@ -2884,7 +2964,7 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
     if event in ("media.play", "media.resume", "media.pause", "media.stop", "media.scrobble"):
         media = await find_or_create_media_plex(data, db, api_key=tmdb_key, conn=conn, user_id=user.id)
         if media is None:
-            return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+            return _unidentified_response(data)
 
     if event == "media.play":
         if not conn or conn.sync_playback:
@@ -2906,7 +2986,7 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
     elif event == "media.resume":
         media = await find_or_create_media_plex(data, db, api_key=tmdb_key, conn=conn, user_id=user.id)
         if media is None:
-            return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+            return _unidentified_response(data)
         if not conn or conn.sync_playback:
             session = await _get_or_open_session(db, session_key, "plex", user.id, media.id)
             session.state = "playing"
@@ -3070,6 +3150,7 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
                     item_data["grandparent_tmdb_id"] = str(_gp_tmdb_id) if _gp_tmdb_id else None
                     item_data["grandparent_tvdb_id"] = plex_client.extract_tvdb_id(grandparent_guids)
                     item_data["grandparent_imdb_id"] = plex_client.extract_imdb_id(grandparent_guids)
+                    item_data["skip_unmatched"] = data.get("skip_unmatched", False)
 
                     try:
                         item_media = await find_or_create_media_plex(
@@ -3119,7 +3200,7 @@ async def _handle_plex_webhook(request: Request, db: AsyncSession, api_key: str,
 
             media = await find_or_create_media_plex(data, db, api_key=tmdb_key, conn=conn, user_id=user.id)
             if media is None:
-                return {"status": "ignored", "reason": "could not identify media"}
+                return _unidentified_response(data, "could not identify media")
 
             quality = data.get("quality") or {}
             if (not quality.get("resolution") or not quality.get("audio_languages")) and conn:
@@ -3190,6 +3271,8 @@ async def _handle_plex_scrobble_webhook(request: Request, db: AsyncSession, api_
     conn = await _get_scrobble_connection_by_id(db, user.id, connection_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Scrobble connection not found")
+    # "Ignore unmatched items" on the connection (#551, #252).
+    data["skip_unmatched"] = bool(conn.ignore_unmatched)
 
     account_title = data.get("account_title", "")
     if account_title and conn.server_username:
@@ -3211,7 +3294,7 @@ async def _handle_plex_scrobble_webhook(request: Request, db: AsyncSession, api_
             return {"status": "ignored", "reason": "duplicate webhook delivery"}
         media = await find_or_create_media_plex(data, db, api_key=tmdb_key, conn=None, user_id=user.id)
         if media is None:
-            return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+            return _unidentified_response(data)
 
     if event == "media.play":
         if conn.sync_playback:
@@ -3233,7 +3316,7 @@ async def _handle_plex_scrobble_webhook(request: Request, db: AsyncSession, api_
     elif event == "media.resume":
         media = await find_or_create_media_plex(data, db, api_key=tmdb_key, conn=None, user_id=user.id)
         if media is None:
-            return {"status": "ignored", "reason": "episode could not be identified (no season/episode/tmdb_id)"}
+            return _unidentified_response(data)
         if conn.sync_playback:
             session = await _get_or_open_session(db, session_key, "plex", user.id, media.id)
             session.state = "playing"
@@ -3422,6 +3505,33 @@ def parse_kodi_payload(payload: dict) -> dict | None:
     }
 
 
+def _prefer_owned(candidate_ids: list[int], owned_ids: set[int]) -> int | None:
+    """From same-title candidates in rank order, the first one the user owns,
+    else simply the first (#597)."""
+    for candidate in candidate_ids:
+        if candidate in owned_ids:
+            return candidate
+    return candidate_ids[0] if candidate_ids else None
+
+
+async def _users_owned_show_ids(db: AsyncSession, user_id: int | None, show_ids: list[int]) -> set[int]:
+    """Which of these shows the user has collected or watched an episode of."""
+    if user_id is None or not show_ids:
+        return set()
+    collected = (
+        select(Media.show_id)
+        .join(Collection, Collection.media_id == Media.id)
+        .where(Collection.user_id == user_id, Media.show_id.in_(show_ids))
+    )
+    watched = (
+        select(Media.show_id)
+        .join(WatchEvent, WatchEvent.media_id == Media.id)
+        .where(WatchEvent.user_id == user_id, Media.show_id.in_(show_ids))
+    )
+    result = await db.execute(collected.union(watched))
+    return {row[0] for row in result.all()}
+
+
 def _kodi_episode_matches(media: Media, data: dict, show: Show | None) -> bool:
     """Is a tmdb_id hit really the episode Kodi is playing?"""
     if show is not None and media.show_id is not None and media.show_id != show.id:
@@ -3456,15 +3566,29 @@ async def find_or_create_media_kodi(
                 pass
 
         if not series_tmdb_id and data.get("series_name"):
-            local = await db.execute(select(Show).where(Show.title.ilike(data["series_name"])))
-            local_show = local.scalars().first()
-            if local_show:
-                series_tmdb_id = local_show.tmdb_id
+            local = await db.execute(select(Show).where(Show.title.ilike(data["series_name"])).order_by(Show.id))
+            local_shows = local.scalars().all()
+            if local_shows:
+                # Same-titled shows (an anime and its live-action remake) are
+                # told apart by which one the user actually has (#597).
+                owned = await _users_owned_show_ids(db, user_id, [sh.id for sh in local_shows])
+                chosen_id = _prefer_owned([sh.id for sh in local_shows], owned)
+                series_tmdb_id = next(sh.tmdb_id for sh in local_shows if sh.id == chosen_id)
             else:
                 try:
                     res = await tmdb.search_shows(data["series_name"], api_key=api_key)
-                    if res.get("results"):
-                        series_tmdb_id = res["results"][0]["id"]
+                    results = res.get("results") or []
+                    if results:
+                        # A title-only search is a guess: when one of the hits
+                        # is a show the user already owns, that is the one
+                        # (#597). The title may differ from Kodi's ("Isekai
+                        # Izakaya" vs its full TMDB name), so ids decide.
+                        hit_ids = [r["id"] for r in results]
+                        owned_rows = await db.execute(select(Show.id, Show.tmdb_id).where(Show.tmdb_id.in_(hit_ids)))
+                        by_tmdb = {tmdb_id: show_id for show_id, tmdb_id in owned_rows.all()}
+                        owned_show_ids = await _users_owned_show_ids(db, user_id, list(by_tmdb.values()))
+                        owned_tmdb = {t for t, sid in by_tmdb.items() if sid in owned_show_ids}
+                        series_tmdb_id = _prefer_owned(hit_ids, owned_tmdb)
                 except Exception:
                     pass
 

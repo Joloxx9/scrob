@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -2181,6 +2182,7 @@ async def sync_items(
     ratingkey_to_media_id: dict[str, int] | None = None,  # accumulated across calls; mutated in-place
     seen_source_ids: set[str] | None = None,  # accumulated across calls; every source_id encountered this run, used to prune deletions afterward
     push_back: dict[int, str] | None = None,  # accumulated across calls; media_id → source_id of newly collected items Scrob has watched but the server reports unwatched (#420)
+    ignore_unmatched: bool = False,  # skip items with no TMDB match silently instead of storing stubs + warnings (#551, #252)
 ) -> list[dict]:  # returns warnings
     items = _expand_multi_episode_items(items, media_type, source)
     print(f"  Syncing {len(items)} {media_type.value}s from {source.value}...")
@@ -2610,6 +2612,12 @@ async def sync_items(
                                     and bool(name)
                                 )
 
+                                if not show_id and ignore_unmatched:
+                                    # The connection asked to leave unmatched
+                                    # items out entirely: no stub, no warning.
+                                    stats["skipped"] += 1
+                                    raise Exception("Skip this item (unmatched)")  # same marker: not counted as an error
+
                                 if not (show_id or can_store_stub):
                                     skipped_warnings.append({
                                         "title": name,
@@ -2984,7 +2992,7 @@ async def _run_jellyfin_sync(user_id: int, job_id: int, movie_limit: int, show_l
                     await db.commit()
 
                     w = await sync_items(items, MediaType.movie, CollectionSource.jellyfin, db, stats, user_id, job_id, api_key=tmdb_api_key,
-                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         seen_source_ids=_seen_collection_source_ids)
                     all_warnings.extend(w)
@@ -3006,7 +3014,7 @@ async def _run_jellyfin_sync(user_id: int, job_id: int, movie_limit: int, show_l
                     print(f"    Mapping {len(series_tmdb_map)} shows to TMDB...")
                     show_map, show_id_to_tmdb = await sync_shows_batch(series_tmdb_map, db, api_key=tmdb_api_key)
                     unmatched_shows = [s for s in shows if str(s.get("Id")) not in show_map]
-                    for s in unmatched_shows:
+                    for s in ([] if conn.ignore_unmatched else unmatched_shows):
                         all_warnings.append({
                             "title": s.get("Name"),
                             "media_type": "series",
@@ -3031,7 +3039,7 @@ async def _run_jellyfin_sync(user_id: int, job_id: int, movie_limit: int, show_l
                         filtered_episodes, MediaType.episode, CollectionSource.jellyfin,
                         db, stats, user_id, job_id, show_map,
                         api_key=tmdb_api_key, show_id_to_tmdb=show_id_to_tmdb,
-                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         seen_source_ids=_seen_collection_source_ids,
                     )
@@ -3042,7 +3050,7 @@ async def _run_jellyfin_sync(user_id: int, job_id: int, movie_limit: int, show_l
                             unmatched_series_episodes, MediaType.episode, CollectionSource.jellyfin,
                             db, stats, user_id, job_id, {},
                             api_key=tmdb_api_key, show_id_to_tmdb={},
-                            sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                            sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                             new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                             seen_source_ids=_seen_collection_source_ids,
                         )
@@ -3204,7 +3212,7 @@ async def _run_emby_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                     await db.commit()
 
                     w = await sync_items(items, MediaType.movie, CollectionSource.emby, db, stats, user_id, job_id, api_key=tmdb_api_key,
-                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         seen_source_ids=_seen_collection_source_ids)
                     all_warnings.extend(w)
@@ -3228,7 +3236,7 @@ async def _run_emby_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                         series_tmdb_map, db, api_key=tmdb_api_key
                     )
                     unmatched_shows = [s for s in shows if str(s.get("Id")) not in show_map]
-                    for s in unmatched_shows:
+                    for s in ([] if conn.ignore_unmatched else unmatched_shows):
                         all_warnings.append({
                             "title": s.get("Name"),
                             "media_type": "series",
@@ -3253,7 +3261,7 @@ async def _run_emby_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                         filtered_episodes, MediaType.episode, CollectionSource.emby,
                         db, stats, user_id, job_id, show_map,
                         api_key=tmdb_api_key, show_id_to_tmdb=show_id_to_tmdb,
-                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         seen_source_ids=_seen_collection_source_ids,
                     )
@@ -3264,7 +3272,7 @@ async def _run_emby_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                             unmatched_series_episodes, MediaType.episode, CollectionSource.emby,
                             db, stats, user_id, job_id, {},
                             api_key=tmdb_api_key, show_id_to_tmdb={},
-                            sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings,
+                            sync_collection=conn.sync_collection, sync_watched=conn.sync_watched, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                             new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                             seen_source_ids=_seen_collection_source_ids,
                         )
@@ -4027,6 +4035,22 @@ async def _reconcile_plex_watchlist(user_id: int, connection_id: int, tmdb_api_k
                 await db.rollback()
 
 
+async def _plex_token_is_scoped_users(db: AsyncSession, conn: MediaServerConnection) -> bool:
+    """Whether conn.token belongs to the Plex user named in conn.server_username,
+    so the token's own watched flags can be trusted for that user (#531).
+    Any doubt (plex.tv unreachable, unknown account) answers False, which keeps
+    the account-scoped play-history path as the only watched source."""
+    from routers.auth import _get_plex_client_identifier
+
+    try:
+        client_id = await _get_plex_client_identifier(db)
+        account = await plex.get_account(client_id, conn.token)
+    except Exception as exc:
+        logger.warning("Could not identify the owner of Plex connection %s's token: %s", conn.id, exc)
+        return False
+    return plex.account_matches_username(account, conn.server_username)
+
+
 async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit: int, connection_id: int | None = None):
     print(f"Starting Plex sync for user {user_id}, job {job_id}")
     async_session = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
@@ -4081,7 +4105,15 @@ async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit
             # filtering), so it stays the sole source of truth whenever server_username
             # is set - this only affects the redundant bulk pass, not sync_watched
             # itself, which still gates the (correct) backfill call further down.
-            plex_watched_state_is_reliable = conn.sync_watched and not conn.server_username
+            #
+            # That only matters when the token belongs to someone else, though.
+            # When it is the scoped user's own token, the bulk data is theirs, and
+            # it is the only place a title marked watched by hand in Plex shows up:
+            # marking played creates no entry in the play history (#531).
+            plex_watched_state_is_reliable = conn.sync_watched and (
+                not conn.server_username
+                or await _plex_token_is_scoped_users(db, conn)
+            )
 
             print(f"  Fetching Plex libraries...")
             libraries = await plex.get_libraries(p_url, p_token)
@@ -4176,7 +4208,7 @@ async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                     await db.commit()
 
                     w = await sync_items(items, MediaType.movie, CollectionSource.plex, db, stats, user_id, job_id, api_key=tmdb_api_key,
-                        sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         ratingkey_to_media_id=_plex_ratingkey_to_media, seen_source_ids=_seen_collection_source_ids)
                     all_warnings.extend(w)
@@ -4344,7 +4376,7 @@ async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                                 stats["errors"] += 1
 
                     unmatched_shows = [s for s in shows if str(s.get("ratingKey")) not in show_map]
-                    for s in unmatched_shows:
+                    for s in ([] if conn.ignore_unmatched else unmatched_shows):
                         all_warnings.append({
                             "title": s.get("title"),
                             "media_type": "series",
@@ -4367,7 +4399,7 @@ async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                         filtered_episodes, MediaType.episode, CollectionSource.plex,
                         db, stats, user_id, job_id, show_map,
                         api_key=tmdb_api_key, show_id_to_tmdb=show_id_to_tmdb,
-                        sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings,
+                        sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                         new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                         ratingkey_to_media_id=_plex_ratingkey_to_media, seen_source_ids=_seen_collection_source_ids,
                     )
@@ -4378,7 +4410,7 @@ async def _run_plex_sync(user_id: int, job_id: int, movie_limit: int, show_limit
                             unmatched_series_episodes, MediaType.episode, CollectionSource.plex,
                             db, stats, user_id, job_id, {},
                             api_key=tmdb_api_key, show_id_to_tmdb={},
-                            sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings,
+                            sync_collection=conn.sync_collection, sync_watched=plex_watched_state_is_reliable, sync_ratings=conn.sync_ratings, ignore_unmatched=conn.ignore_unmatched,
                             new_watched_ids=_new_watched, new_ratings=_new_ratings, new_collected_ids=_new_collected, connection_id=conn.id, push_back=_push_back,
                             ratingkey_to_media_id=_plex_ratingkey_to_media, seen_source_ids=_seen_collection_source_ids,
                         )

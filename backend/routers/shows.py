@@ -30,6 +30,7 @@ from core import tmdb
 from core import tvdb as tvdb_client
 from core.episode_order import (
     ensure_episode_order_mapping,
+    refresh_episode_orders_for_show,
     get_default_episode_order,
     series_tmdb_ids_for_media,
     validate_default_episode_order,
@@ -2749,6 +2750,14 @@ async def refresh_show_metadata(
     all_media_ids = episode_ids + orphan_ids
     await refresh_technical_data(db, all_media_ids, current_user.id)
 
+    # A show on a TVDB or episode-group order also has a stored mapping and
+    # per-order positions, which only cover the episodes that existed when
+    # they were built. Refreshing must extend them too, or new episodes keep
+    # landing on separate TVDB-numbered rows (#598).
+    await refresh_episode_orders_for_show(
+        db, show, api_key, await get_user_tvdb_key(db, current_user.id), force_mapping=True,
+    )
+
     await db.commit()
     return {"message": "Metadata refreshed successfully"}
 
@@ -3004,7 +3013,7 @@ async def get_tvdb_show(
 
     # Prefer TMDB's networks - they carry the id + logo the /network/{id} link
     # needs, and a TVDB-ordered show still has a TMDB counterpart here whenever
-    # tmdb_id_cross is set. TVDB's own network list (name only, often empty) is
+    # tmdb_id_cross is set. TVDB's own networks (originalNetwork/latestNetwork, name only) are
     # just the fallback for a show with no TMDB presence at all.
     if tmdb_show.get("networks"):
         networks = [
@@ -3017,8 +3026,8 @@ async def get_tvdb_show(
             for n in tmdb_show["networks"]
         ]
     else:
-        networks = [{"id": None, "name": n.get("name"), "logo_path": None, "origin_country": None}
-                    for n in (raw.get("networks") or []) if n.get("name")]
+        networks = [{"id": None, "name": name, "logo_path": None, "origin_country": None}
+                    for name in tvdb_client.network_names(raw)]
 
     rewatch_info = None
     if show:
@@ -3784,6 +3793,11 @@ async def refresh_tvdb_show_metadata(
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Episode mapping failed: {exc}")
+        # The mapping was just rebuilt; bring the stored order positions and
+        # any TVDB-numbered episode rows in line with it (#598).
+        await refresh_episode_orders_for_show(
+            db, show, tmdb_api_key, api_key, force_mapping=False,
+        )
         await db.commit()
         return {
             "message": "Episode mapping refreshed successfully",
